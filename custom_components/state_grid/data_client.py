@@ -129,6 +129,10 @@ _I='code'
 _H='channelCode'
 _G='errcode'
 _F='1'
+# 业务接口"这一格真答上了"的码。和下面各解析点用的是同一组判据，别再让"回包非空"
+# 冒充成功——-100 之类的错误码也是非空 dict（21 号：空 userId 打余额回 -100，
+# 结果 fetch_ok 被推进、timestamp 前移，那一格沿用了旧缓存却没人知道）。
+WEB_OK_CODES=('1','0000','000000')
 _E='source'
 _D=None
 _C='serviceCode'
@@ -394,19 +398,44 @@ class StateGridDataClient:
                         LOGGER.warning('取数异常(%s)：%s %s',api,type(exc).__name__,str(exc)[:120])
                         return {'code':'fetch_error','message':str(exc)[:120]}
 
+        def __apply_web_identity(A):
+                """把网页会话的身份并进客户端。载荷里要用 `userId` / `token` 的那些请求是在
+                **调用方就构造好**的，所以这一步必须在构造之前跑一次（见 refresh_data 开头）。
+
+                这里是**合并**而不是整份替换：网页给的 `userInfo` 未必带 `userId` /
+                `loginAccount` 两个键，直接顶掉 load_data 那份空壳，后面 `userInfo[_W]`
+                这个硬下标就会 KeyError 把整轮掀掉。
+                """
+                info=getattr(A.web,'user_info',None)
+                if isinstance(info,dict) and info:
+                        merged=dict(A.userInfo or {});merged.update(info)
+                        A.userInfo=merged
+                # 网页那份 token 为空时别把已有的顶上掉（会话刚过期还没重登的窗口里它是空串）
+                tok=getattr(A.web,'token','')
+                if tok:A.token=tok
+
+        async def __attach_web(A):
+                """挂一次网页通道（已挂过就直接用现成的）。挂不上时 A.web 记 _V，本轮别再敲。"""
+                if A.web is _D or A.web is _V:A.web=await web_api.async_attach(A) or _V
+                return A.web is not _D and A.web is not _V
+
         async def __fetch_web(A,api,data):
                 """问一次网页。挂不上/供不上都回 _D（调用方按缺数处理），别在这里编造成功。"""
                 # _D=还没试过；_V=试过但没挂上——两种都可以再试，但 async_attach 自己带闸门
                 # （连致失败越多隔得越久），所以每格都走到这里也不会变成逐格敲登录。
-                if A.web is _D or A.web is _V:A.web=await web_api.async_attach(A) or _V
-                if A.web is _D or A.web is _V:return _D
+                if not await A.__attach_web():return _D
                 if A.web.unavailable():return _D   # 本轮已锁/当天已冷却：零请求直接回缓存
-                A.userInfo=A.web.user_info or A.userInfo;A.token=A.web.token
+                A.__apply_web_identity()
                 W0=await A.web.async_call(api,data)
-                if W0:
+                if W0 and str((W0 or {}).get(_I,'')) in WEB_OK_CODES:
                         LOGGER.debug('网页通道取到 %s',api.split("/member/")[-1])
                         A.fetch_ok+=1
                         return W0
+                if W0:
+                        # 拿到的是错误码：这一格按缺数处理，回落到 App 那份缓存，
+                        # 并且**不计 fetch_ok**——不然闸门会以为本轮成功
+                        LOGGER.warning('网页通道 %s 回的是错误码：%s %s',api.split("/member/")[-1],
+                                       W0.get(_I),str(W0.get('message') or W0.get('resultMessage') or '')[:60])
                 return _D
 
         async def __fetch(A,api,data,header=_D):
@@ -442,14 +471,21 @@ class StateGridDataClient:
                 return {'code':'no_cache','message':'这一格网页没供上、缓存里也没有载荷'}
 
         async def __get_door_number(A):
-                B=configuration[_Ac];G={_C:B[_C],_E:B[_E],_T:B[_T],_Q:{_l:B[_Q][_l],_m:B[_Q][_m],_n:B[_Q][_n],_o:B[_Q][_o]},_AX:{_W:A.userInfo[_W]},_AA:A.token};C=await A.__fetch_safe(get_door_number_api,G);H=A.handle_request_result_message('get_door_number_api',C)
-                if _I in C and str(C[_I]) in ('1', '0000', '000000') and _A in C and _AG in C[_A]:
+                B=configuration[_Ac];U0=(A.userInfo or {});G={_C:B[_C],_E:B[_E],_T:B[_T],_Q:{_l:B[_Q][_l],_m:B[_Q][_m],_n:B[_Q][_n],_o:B[_Q][_o]},_AX:{_W:U0.get(_W,'')},_AA:A.token};C=await A.__fetch_safe(get_door_number_api,G);H=A.handle_request_result_message('get_door_number_api',C)
+                if _I in C and str(C[_I]) in WEB_OK_CODES and _A in C and _AG in C[_A]:
                         E={}
-                        if A.powerUserList is not _D:E={A[_g]:A for A in A.powerUserList}
+                        # 户号键做别名兜底：后加的表可能只带 consNo，缺 consNo_dst 时别在这里 KeyError
+                        if A.powerUserList is not _D:
+                                for A0 in A.powerUserList:
+                                        if _g not in A0 and 'consNo'in A0:A0[_g]=A0['consNo']
+                                        if A0.get(_g):E[A0[_g]]=A0
                         F=[]
                         for D in C[_A][_AG][_AT]:
-                                if D[_g]in E:F.append(E[D[_g]])
-                                elif _AY in D and D[_AY]!='05':F.append(D)
+                                D0=D.get(_g) or D.get('consNo')
+                                if D0 and D0 in E:F.append(E[D0])
+                                elif _AY in D and D[_AY]!='05':
+                                        if D0 and _g not in D:D[_g]=D0
+                                        F.append(D)
                         A.powerUserList=F;return{_G:0}
                 return{_G:1,_y:H}
 
@@ -509,15 +545,26 @@ class StateGridDataClient:
                 C.push_pending=_N
                 C.fetch_ok=0
                 try:
+                        if C.web_channel and C.web_priority:
+                                # 先把网页会话挂上并同步身份，再开始构造任何业务载荷：
+                                # 载荷里的 userId / token 是在调用方就填好的，晚一步（到
+                                # __fetch_web 里才同步）第一轮就会带空 userId 打出去，
+                                # 站点回 -100，那一格静默沿用旧缓存（21 号）
+                                if await C.__attach_web():C.__apply_web_identity()
                         if f:await C.__get_door_number()
                         A6=f or int(time.time()*1000)-C.timestamp>C.refresh_interval*3600*1000
                         if A6 is _N:return
                         H=datetime.datetime.now();D=H-datetime.timedelta(days=1);U=f"{D.year}-{D.month:02d}-{D.day:02d}";F=D-datetime.timedelta(days=40);V=f"{F.year}-{F.month:02d}-{F.day:02d}"
                         if not C.powerUserList:LOGGER.warning('本轮电表列表为空，没有任何户号可取数')
                         for A in C.powerUserList:
-                                A7=A[_g];C.doorAccountDict[A7]=A;await C.__get_door_balance(A)
+                                # 后加的那块表常常只带回最少几个键，户号可能坐在 consNo 上；
+                                # 补一份别名让下游那几十个 `A[_g]` 不用逐个改（22 号同类隐患）
+                                if _g not in A and 'consNo'in A:A[_g]=A['consNo']
+                                A7=A.get(_g)
+                                if not A7:LOGGER.warning('有一块户号既没有 consNo_dst 也没有 consNo，本轮跳过它');continue
+                                C.doorAccountDict[A7]=A;await C.__get_door_balance(A)
                                 if _Y in A:
-                                        g=catchFloat(A[_Y],'accountBalance');AB=catchFloat(A[_Y],'estiAmt');AC=catchFloat(A[_Y],'prepayBal');W=catchFloat(A[_Y],'sumMoney');AD=catchFloat(A[_Y],'historyOwe');h=A[_Y][_AK];i=''
+                                        g=catchFloat(A[_Y],'accountBalance');AB=catchFloat(A[_Y],'estiAmt');AC=catchFloat(A[_Y],'prepayBal');W=catchFloat(A[_Y],'sumMoney');AD=catchFloat(A[_Y],'historyOwe');h=A[_Y].get(_AK,'');i=''
                                         if y in A[_Y]:i=A[_Y][y]
                                         A8=h==_F;X=h=='0';j=not(not X or i!=_F)
                                         if A8:A[I]=W

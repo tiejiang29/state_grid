@@ -194,6 +194,22 @@ SENSOR_TYPES = [
 ]
 
 
+def resolve_meter_identity(door_account):
+    """户号在设备名 / 型号里的显示来源。
+
+    App 登录响应的 `powerUserList` 里，后加的那块表常常只带回最少几个键，不带
+    `elecAddr_dst` / `consName_dst`。这两个键**只影响显示**——以前是硬下标，一块表缺键就
+    KeyError，把整个 sensor 平台的 setup 掀掉，同账号其他表的实体也一个都建不出来。
+    """
+    cons_no = door_account.get("consNo_dst") or door_account.get("consNo") or ""
+    name = (door_account.get("elecAddr_dst") or door_account.get("elecAddr")
+            or door_account.get("consName_dst") or door_account.get("consName")
+            or ("户号 " + cons_no if cons_no else "未知户号"))
+    owner = door_account.get("consName_dst") or door_account.get("consName") or ""
+    model = "户号：" + (owner + " - " + cons_no if owner and cons_no else (cons_no or "未知"))
+    return cons_no, name, model
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
@@ -231,7 +247,8 @@ class StateGridSensor(CoordinatorEntity[StateGridCoordinator], SensorEntity):
         super().__init__(coordinator)
         self.door_account = door_account
         self.sensor_type = sensor_type
-        cons_no = door_account["consNo_dst"]
+        cons_no, device_name, device_model = resolve_meter_identity(door_account)
+        self._cons_no = cons_no
         key = sensor_type["key"]
         self.entity_id = (
             SENSOR_DOMAIN + ".state_grid" + "_" + cons_no + "_" + key
@@ -249,17 +266,17 @@ class StateGridSensor(CoordinatorEntity[StateGridCoordinator], SensorEntity):
                 "native_unit_of_measurement"
             ]
         self._attr_device_info = {
-            "name": door_account["elecAddr_dst"],
+            "name": device_name,
             "identifiers": {(DOMAIN, cons_no)},
             "sw_version": VERSION,
             "manufacturer": "国家电网",
-            "model": "户号：" + door_account["consName_dst"] + " - " + cons_no,
+            "model": device_model,
         }
 
     @property
     def native_value(self):
         """主状态值。"""
-        data = self.coordinator.data[self.door_account["consNo_dst"]]
+        data = self.coordinator.data[self._cons_no]
         key = self.sensor_type["key"]
         if key in ("recent_30_daily_ele_list", "recent_12_monthly_ele_list"):
             return "图表"
@@ -268,7 +285,7 @@ class StateGridSensor(CoordinatorEntity[StateGridCoordinator], SensorEntity):
     @property
     def extra_state_attributes(self):
         """图表实体附加 graph 属性。"""
-        data = self.coordinator.data[self.door_account["consNo_dst"]]
+        data = self.coordinator.data[self._cons_no]
         key = self.sensor_type["key"]
         if key == "recent_30_daily_ele_list":
             return {"graph": data.get("recent_30_daily_ele_list", [])}
